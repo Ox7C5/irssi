@@ -369,8 +369,8 @@ static void cmd_reload(const char *data)
 static void settings_save_fe(const char *fname)
 {
 	if (settings_save(fname, FALSE /* not autosaved */)) {
-		printformat(NULL, NULL, MSGLEVEL_CLIENTNOTICE,
-			    TXT_CONFIG_SAVED, fname);
+		printformat(NULL, NULL, MSGLEVEL_CLIENTNOTICE, TXT_CONFIG_SAVED,
+		            fname != NULL ? fname : settings_get_save_path());
 	}
 }
 
@@ -393,19 +393,20 @@ static void cmd_save(const char *data)
 		return;
 
 	if (*fname == '\0')
-		fname = mainconfig->fname;
+		fname = NULL;
 
-	if (!irssi_config_is_changed(fname))
+	if ((fname == NULL && settings_config_is_fragmented()) || !irssi_config_is_changed(fname))
 		settings_save_fe(fname);
 	else {
                 /* config file modified outside irssi */
-		printformat(NULL, NULL, MSGLEVEL_CLIENTNOTICE,
-			    TXT_CONFIG_MODIFIED, fname);
+		const char *target = fname != NULL ? fname : mainconfig->fname;
+
+		printformat(NULL, NULL, MSGLEVEL_CLIENTNOTICE, TXT_CONFIG_MODIFIED, target);
 
 		format = format_get_text(MODULE_NAME, NULL, NULL, NULL,
 					 TXT_OVERWRITE_CONFIG);
-		keyboard_entry_redirect((SIGNAL_FUNC) settings_save_confirm,
-					format, 0, g_strdup(fname));
+		keyboard_entry_redirect((SIGNAL_FUNC) settings_save_confirm, format, 0,
+		                        g_strdup(target));
 		g_free(format);
 	}
 

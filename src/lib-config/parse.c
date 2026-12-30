@@ -112,31 +112,65 @@ static void config_parse_peek_token(GScanner *scanner, CONFIG_NODE *node)
 }
 
 /* get optional token, optionally warn if it's missing */
-static void config_parse_warn_missing(CONFIG_REC *rec, CONFIG_NODE *node,
-				      GTokenType expected_token, int print_warning)
+static gboolean config_parse_warn_missing(CONFIG_REC *rec, CONFIG_NODE *node,
+                                          GTokenType expected_token, int print_warning)
 {
 	config_parse_peek_token(rec->scanner, node);
 	if (rec->scanner->next_token == expected_token) {
 		g_scanner_get_next_token(rec->scanner);
-		return;
+		return TRUE;
 	}
 
         if (print_warning)
 		g_scanner_warn(rec->scanner, "Warning: missing '%c'", expected_token);
+	return FALSE;
 }
 
-static void config_parse_loop(CONFIG_REC *rec, CONFIG_NODE *node, GTokenType expect);
+typedef struct {
+	const char *text;
+	GArray *lines;
+	CONFIG_SPAN_FUNC func;
+	gpointer data;
+} CONFIG_SOURCE;
 
-static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node)
+static gsize source_position(CONFIG_SOURCE *source, GScanner *scanner)
 {
-	CONFIG_NODE *newnode;
+	return g_array_index(source->lines, gsize, scanner->line - 1) + scanner->position;
+}
+
+static gsize source_token_start(CONFIG_SOURCE *source, GScanner *scanner)
+{
+	const char *p = source->text + source_position(source, scanner);
+
+	/* GScanner omits spaces and C-style comments before returning a token. */
+	for (;;) {
+		p += strspn(p, " \t");
+		if (!g_str_has_prefix(p, "/*"))
+			break;
+		p = strstr(p + 2, "*/");
+		if (p == NULL)
+			return strlen(source->text);
+		p += 2;
+	}
+	return p - source->text;
+}
+
+static void config_parse_loop(CONFIG_REC *rec, CONFIG_NODE *node, GTokenType expect,
+                              CONFIG_SOURCE *source);
+
+static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node, CONFIG_SOURCE *source)
+{
+	CONFIG_NODE *newnode = NULL;
+	CONFIG_SPAN span = { 0 };
 	GTokenType last_char;
-	int print_warning;
+	int print_warning = FALSE;
 	char *key;
 
 	g_return_val_if_fail(rec != NULL, G_TOKEN_ERROR);
 	g_return_val_if_fail(node != NULL, G_TOKEN_ERROR);
 
+	if (source != NULL)
+		span.start = span.value_start = source_token_start(source, rec->scanner);
 	config_parse_get_token(rec->scanner, node);
 
 	last_char = (GTokenType) (node->type == NODE_TYPE_LIST ? ',' : ';');
@@ -148,6 +182,10 @@ static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node)
 		key = g_strdup(rec->scanner->value.v_string);
 
                 config_parse_warn_missing(rec, node, '=', TRUE);
+		if (source != NULL) {
+			config_parse_peek_token(rec->scanner, node);
+			span.value_start = source_token_start(source, rec->scanner);
+		}
 		config_parse_get_token(rec->scanner, node);
 	}
 
@@ -155,17 +193,12 @@ static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node)
 	case G_TOKEN_STRING:
 		/* value */
 		config_node_set_str(rec, node, key, rec->scanner->value.v_string);
+		if (source != NULL)
+			newnode = key != NULL ? config_node_find(node, key) :
+			                        g_slist_last(node->value)->data;
 		g_free_not_null(key);
 
 		print_warning = TRUE;
-		if (node->type == NODE_TYPE_LIST) {
-			/* if it's last item it doesn't need comma */
-			config_parse_peek_token(rec->scanner, node);
-			if (rec->scanner->next_token == ')')
-				print_warning = FALSE;
-		}
-
-		config_parse_warn_missing(rec, node, last_char, print_warning);
 		break;
 
 	case '{':
@@ -176,14 +209,13 @@ static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node)
 		}
 
 		newnode = config_node_section(rec, node, key, NODE_TYPE_BLOCK);
-		config_parse_loop(rec, newnode, (GTokenType) '}');
+		config_parse_loop(rec, newnode, (GTokenType) '}', source);
 		g_free_not_null(key);
 
 		config_parse_get_token(rec->scanner, node);
 		if (rec->scanner->token != '}')
 			return (GTokenType) '}';
 
-		config_parse_warn_missing(rec, node, last_char, FALSE);
 		break;
 
 	case '(':
@@ -194,14 +226,13 @@ static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node)
 		}
 
 		newnode = config_node_section(rec, node, key, NODE_TYPE_LIST);
-		config_parse_loop(rec, newnode, (GTokenType) ')');
+		config_parse_loop(rec, newnode, (GTokenType) ')', source);
 		g_free_not_null(key);
 
 		config_parse_get_token(rec->scanner, node);
 		if (rec->scanner->token != ')')
 			return (GTokenType) ')';
 
-		config_parse_warn_missing(rec, node, last_char, FALSE);
 		break;
 
 	default:
@@ -210,10 +241,23 @@ static GTokenType config_parse_symbol(CONFIG_REC *rec, CONFIG_NODE *node)
 		return G_TOKEN_STRING;
 	}
 
-        return G_TOKEN_NONE;
+	if (source != NULL)
+		span.end = span.value_end = source_position(source, rec->scanner);
+	if (print_warning && node->type == NODE_TYPE_LIST) {
+		config_parse_peek_token(rec->scanner, node);
+		if (rec->scanner->next_token == ')')
+			print_warning = FALSE;
+	}
+	if (config_parse_warn_missing(rec, node, last_char, print_warning) && source != NULL)
+		span.end = source_position(source, rec->scanner);
+	if (source != NULL)
+		source->func(newnode, span, source->data);
+
+	return G_TOKEN_NONE;
 }
 
-static void config_parse_loop(CONFIG_REC *rec, CONFIG_NODE *node, GTokenType expect)
+static void config_parse_loop(CONFIG_REC *rec, CONFIG_NODE *node, GTokenType expect,
+                              CONFIG_SOURCE *source)
 {
 	GTokenType expected_token;
 
@@ -225,7 +269,7 @@ static void config_parse_loop(CONFIG_REC *rec, CONFIG_NODE *node, GTokenType exp
 		if (rec->scanner->next_token == expect ||
 		    rec->scanner->next_token == G_TOKEN_EOF) break;
 
-		expected_token = config_parse_symbol(rec, node);
+		expected_token = config_parse_symbol(rec, node, source);
 		if (expected_token != G_TOKEN_NONE) {
 			if (expected_token == G_TOKEN_ERROR)
 				expected_token = G_TOKEN_NONE;
@@ -285,7 +329,7 @@ int config_parse(CONFIG_REC *rec)
 
 	config_parse_init(rec, rec->fname);
 	g_scanner_input_file(rec->scanner, fd);
-	config_parse_loop(rec, rec->mainnode, G_TOKEN_EOF);
+	config_parse_loop(rec, rec->mainnode, G_TOKEN_EOF, NULL);
 	g_scanner_destroy(rec->scanner);
 
 	close(fd);
@@ -293,14 +337,35 @@ int config_parse(CONFIG_REC *rec)
 	return rec->last_error == NULL ? 0 : -1;
 }
 
-int config_parse_data(CONFIG_REC *rec, const char *data, const char *input_name)
+int config_parse_spans(CONFIG_REC *rec, const char *data, const char *name, CONFIG_SPAN_FUNC func,
+                       gpointer user_data)
 {
-	config_parse_init(rec, input_name);
+	CONFIG_SOURCE source = { data, NULL, func, user_data };
+
+	if (func != NULL) {
+		const char *p;
+		gsize offset = 0;
+
+		source.lines = g_array_new(FALSE, FALSE, sizeof(gsize));
+		g_array_append_val(source.lines, offset);
+		for (p = data; (p = strchr(p, '\n')) != NULL;) {
+			offset = ++p - data;
+			g_array_append_val(source.lines, offset);
+		}
+	}
+	config_parse_init(rec, name);
 	g_scanner_input_text(rec->scanner, data, strlen(data));
-	config_parse_loop(rec, rec->mainnode, G_TOKEN_EOF);
+	config_parse_loop(rec, rec->mainnode, G_TOKEN_EOF, func != NULL ? &source : NULL);
 	g_scanner_destroy(rec->scanner);
+	if (source.lines != NULL)
+		g_array_free(source.lines, TRUE);
 
 	return rec->last_error == NULL ? 0 : -1;
+}
+
+int config_parse_data(CONFIG_REC *rec, const char *data, const char *input_name)
+{
+	return config_parse_spans(rec, data, input_name, NULL, NULL);
 }
 
 CONFIG_REC *config_open(const char *fname, int create_mode)

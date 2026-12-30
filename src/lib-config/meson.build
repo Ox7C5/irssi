@@ -3,6 +3,7 @@
 libconfig_a = static_library(
   'irssi_config',
   files(
+    'fragments.c',
     'get.c',
     'parse.c',
     'set.c',

@@ -26,6 +26,12 @@
 #define CONFIG_INDENT_SIZE 2
 static const char *indent_block = "  "; /* needs to be the same size as CONFIG_INDENT_SIZE! */
 
+typedef struct {
+	GString *text;
+	int tmp_indent_level;
+	int tmp_last_lf;
+} CONFIG_WRITER;
+
 #if GLIB_CHECK_VERSION(2, 76, 0)
 /* nothing */
 #else
@@ -36,20 +42,17 @@ static gchar *g_string_free_and_steal(GString *string)
 #endif
 
 /* write needed amount of indentation to the start of the line */
-static int config_write_indent(CONFIG_REC *rec)
+static int config_write_indent(CONFIG_WRITER *rec)
 {
 	int n;
 
-	for (n = 0; n < rec->tmp_indent_level/CONFIG_INDENT_SIZE; n++) {
-		if (g_io_channel_write_chars(rec->handle, indent_block, CONFIG_INDENT_SIZE,
-					     NULL, NULL) == G_IO_STATUS_ERROR)
-			return -1;
-	}
+	for (n = 0; n < rec->tmp_indent_level / CONFIG_INDENT_SIZE; n++)
+		g_string_append_len(rec->text, indent_block, CONFIG_INDENT_SIZE);
 
 	return 0;
 }
 
-static int config_write_str(CONFIG_REC *rec, const char *str)
+static int config_write_str(CONFIG_WRITER *rec, const char *str)
 {
 	const char *strpos, *p;
 
@@ -67,15 +70,11 @@ static int config_write_str(CONFIG_REC *rec, const char *str)
 
 		p = strchr(strpos, '\n');
 		if (p == NULL) {
-			if (g_io_channel_write_chars(rec->handle, strpos, strlen(strpos),
-						     NULL, NULL) == G_IO_STATUS_ERROR)
-				return -1;
+			g_string_append(rec->text, strpos);
 			strpos = "";
 			rec->tmp_last_lf = FALSE;
 		} else {
-			if (g_io_channel_write_chars(rec->handle, strpos, (int) (p-strpos)+1,
-						     NULL, NULL) == G_IO_STATUS_ERROR)
-				return -1;
+			g_string_append_len(rec->text, strpos, p - strpos + 1);
 			strpos = p+1;
 			rec->tmp_last_lf = TRUE;
 		}
@@ -121,7 +120,7 @@ static char *config_escape_string(const char *text)
 	return ret;
 }
 
-static int config_write_word(CONFIG_REC *rec, const char *word, int string)
+static int config_write_word(CONFIG_WRITER *rec, const char *word, int string)
 {
 	char *str;
 	int ret;
@@ -129,7 +128,7 @@ static int config_write_word(CONFIG_REC *rec, const char *word, int string)
 	g_return_val_if_fail(rec != NULL, -1);
 	g_return_val_if_fail(word != NULL, -1);
 
-	if (!string && !config_has_specials(word))
+	if (!string && *word != '\0' && !g_ascii_isdigit(*word) && !config_has_specials(word))
 		return config_write_str(rec, word);
 
 	str = config_escape_string(word);
@@ -139,9 +138,9 @@ static int config_write_word(CONFIG_REC *rec, const char *word, int string)
 	return ret;
 }
 
-static int config_write_block(CONFIG_REC *rec, CONFIG_NODE *node, int list, int line_feeds);
+static int config_write_block(CONFIG_WRITER *rec, CONFIG_NODE *node, int list, int line_feeds);
 
-static int config_write_node(CONFIG_REC *rec, CONFIG_NODE *node, int line_feeds)
+static int config_write_node(CONFIG_WRITER *rec, CONFIG_NODE *node, int line_feeds)
 {
 	g_return_val_if_fail(rec != NULL, -1);
 	g_return_val_if_fail(node != NULL, -1);
@@ -210,9 +209,9 @@ static int config_write_node(CONFIG_REC *rec, CONFIG_NODE *node, int line_feeds)
 	return 0;
 }
 
-static int config_block_get_length(CONFIG_REC *rec, CONFIG_NODE *node);
+static int config_block_get_length(CONFIG_WRITER *rec, CONFIG_NODE *node);
 
-static int config_node_get_length(CONFIG_REC *rec, CONFIG_NODE *node)
+static int config_node_get_length(CONFIG_WRITER *rec, CONFIG_NODE *node)
 {
 	int len;
 
@@ -243,7 +242,7 @@ static int config_node_get_length(CONFIG_REC *rec, CONFIG_NODE *node)
 
 /* return the number of characters `node' and it's subnodes take
    if written to file */
-static int config_block_get_length(CONFIG_REC *rec, CONFIG_NODE *node)
+static int config_block_get_length(CONFIG_WRITER *rec, CONFIG_NODE *node)
 {
 	GSList *tmp;
 	int len;
@@ -260,7 +259,7 @@ static int config_block_get_length(CONFIG_REC *rec, CONFIG_NODE *node)
 }
 
 /* check if `node' and it's subnodes fit in one line in the config file */
-static int config_block_fit_one_line(CONFIG_REC *rec, CONFIG_NODE *node)
+static int config_block_fit_one_line(CONFIG_WRITER *rec, CONFIG_NODE *node)
 {
 	g_return_val_if_fail(rec != NULL, 0);
 	g_return_val_if_fail(node != NULL, 0);
@@ -269,7 +268,7 @@ static int config_block_fit_one_line(CONFIG_REC *rec, CONFIG_NODE *node)
 		config_node_get_length(rec, node) <= MAX_CHARS_IN_LINE;
 }
 
-static int config_write_block(CONFIG_REC *rec, CONFIG_NODE *node, int list, int line_feeds)
+static int config_write_block(CONFIG_WRITER *rec, CONFIG_NODE *node, int list, int line_feeds)
 {
 	GSList *tmp;
 	int list_line_feeds, node_line_feeds;
@@ -305,99 +304,131 @@ static int config_write_block(CONFIG_REC *rec, CONFIG_NODE *node, int list, int 
 	return 0;
 }
 
+char *config_render_node(CONFIG_NODE *node)
+{
+	CONFIG_WRITER writer = { g_string_new(NULL), 0, TRUE };
+
+	config_write_node(&writer, node, !config_block_fit_one_line(&writer, node));
+	return g_string_free_and_steal(writer.text);
+}
+
 int config_write(CONFIG_REC *rec, const char *fname, int create_mode)
 {
+	CONFIG_WRITER writer;
 	int ret;
-	int fd;
-	int save_errno;
+
+	g_return_val_if_fail(rec != NULL, -1);
+	writer = (CONFIG_WRITER){ g_string_new(NULL), 0, TRUE };
+	ret = config_write_block(&writer, rec->mainnode, FALSE, TRUE);
+	if (ret == 0) {
+		CONFIG_STAGED_FILE *file =
+		    config_stage_file(rec, fname, create_mode, writer.text->str);
+
+		ret = file != NULL ? config_commit_file(rec, file, TRUE) : -1;
+		config_discard_file(file);
+	}
+	g_string_free(writer.text, TRUE);
+	return ret;
+}
+
+struct _CONFIG_STAGED_FILE {
+	char *dest;
+	char *temp;
+};
+
+static void config_file_error(CONFIG_REC *rec, const char *name, int error)
+{
+	char *msg = g_strdup_printf("%s: %s", name, g_strerror(error != 0 ? error : EIO));
+
+	config_error(rec, msg);
+	g_free(msg);
+}
+
+CONFIG_STAGED_FILE *config_stage_file(CONFIG_REC *rec, const char *fname, int mode,
+                                      const char *data)
+{
+	CONFIG_STAGED_FILE *file;
 	const char *base_name;
-	char *tmp_name = NULL;
-	char *dest_name = NULL;
+	char *dest, *dirname, *temp;
+	GIOChannel *handle;
+	int fd, error;
 #if !defined(_POSIX_VERSION) || _POSIX_VERSION < 200809L
 	char resolved_path[PATH_MAX] = { 0 };
 #endif
 
-	g_return_val_if_fail(rec != NULL, -1);
-        g_return_val_if_fail(fname != NULL || rec->fname != NULL, -1);
-        g_return_val_if_fail(create_mode != -1 || rec->create_mode != -1, -1);
+	g_return_val_if_fail(rec != NULL, NULL);
+	g_return_val_if_fail(fname != NULL || rec->fname != NULL, NULL);
+	g_return_val_if_fail(mode != -1 || rec->create_mode != -1, NULL);
 
 	base_name = fname != NULL ? fname : rec->fname;
 
 	/* expand all symlinks; else we may replace a symlink with a regular file */
 #if !defined(_POSIX_VERSION) || _POSIX_VERSION < 200809L
 	/* variable path length not supported by glibc < 2.3, Solaris < 11 */
-	errno = 0;
-	if ((dest_name = realpath(base_name, resolved_path)) != NULL) {
-		dest_name = g_strdup(dest_name);
-	}
+	dest = g_strdup(realpath(base_name, resolved_path));
 #else
-	dest_name = realpath(base_name, NULL);
+	dest = realpath(base_name, NULL);
 #endif
 
-	if (dest_name == NULL) {
-		if (errno == ENOENT) {
-			dest_name = g_strdup(base_name);
-			errno = 0;
-		} else {
-			config_error(rec, g_strerror(errno));
-			ret = -1;
-			goto out;
+	if (dest == NULL) {
+		if (errno != ENOENT) {
+			config_file_error(rec, base_name, errno);
+			return NULL;
 		}
+		dest = g_strdup(base_name);
 	}
 
-	tmp_name = g_strdup_printf("%s.XXXXXX", dest_name);
+	dirname = g_path_get_dirname(dest);
+	temp = g_build_filename(dirname, ".irssi-XXXXXX", NULL);
+	g_free(dirname);
 
-	fd = g_mkstemp_full(tmp_name,
-			   O_WRONLY | O_TRUNC | O_CREAT,
-			   create_mode != -1 ? create_mode : rec->create_mode);
+	fd = g_mkstemp_full(temp, O_WRONLY | O_TRUNC | O_CREAT,
+	                    mode != -1 ? mode : rec->create_mode);
 	if (fd == -1) {
-		config_error(rec, g_strerror(errno));
-		ret = -1;
-		goto out;
+		config_file_error(rec, base_name, errno);
+		g_free(dest);
+		g_free(temp);
+		return NULL;
 	}
 
-	rec->handle = g_io_channel_unix_new(fd);
-	g_io_channel_set_encoding(rec->handle, NULL, NULL);
-	g_io_channel_set_close_on_unref(rec->handle, TRUE);
-
-	rec->tmp_indent_level = 0;
-	rec->tmp_last_lf = TRUE;
-        ret = config_write_block(rec, rec->mainnode, FALSE, TRUE);
-	save_errno = errno;
-
-	if (ret == -1) {
-		/* write error */
-		unlink(tmp_name);
-		config_error(rec, save_errno == 0 ? "bug" : g_strerror(save_errno));
-		goto out;
+	handle = g_io_channel_unix_new(fd);
+	g_io_channel_set_encoding(handle, NULL, NULL);
+	g_io_channel_set_close_on_unref(handle, TRUE);
+	errno = 0;
+	if (g_io_channel_write_chars(handle, data, -1, NULL, NULL) != G_IO_STATUS_NORMAL ||
+	    g_io_channel_flush(handle, NULL) != G_IO_STATUS_NORMAL || fsync(fd) != 0) {
+		error = errno;
+		g_io_channel_unref(handle);
+		unlink(temp);
+		config_file_error(rec, base_name, error);
+		g_free(dest);
+		g_free(temp);
+		return NULL;
 	}
+	g_io_channel_unref(handle);
+	file = g_new(CONFIG_STAGED_FILE, 1);
+	*file = (CONFIG_STAGED_FILE){ dest, temp };
+	return file;
+}
 
-	ret = fsync(fd);
-	save_errno = errno;
-
-	if (ret == -1) {
-		unlink(tmp_name);
-		config_error(rec, g_strerror(errno));
-		goto out;
+int config_commit_file(CONFIG_REC *rec, CONFIG_STAGED_FILE *file, gboolean replace)
+{
+	if ((replace ? rename(file->temp, file->dest) : link(file->temp, file->dest)) != 0) {
+		config_file_error(rec, file->dest, errno);
+		return -1;
 	}
+	if (replace)
+		g_free_and_null(file->temp);
+	return 0;
+}
 
-	g_io_channel_unref(rec->handle);
-	rec->handle = NULL;
-
-	if (rename(tmp_name, dest_name) == -1) {
-		unlink(tmp_name);
-		config_error(rec, g_strerror(errno));
-		goto out;
+void config_discard_file(CONFIG_STAGED_FILE *file)
+{
+	if (file != NULL) {
+		if (file->temp != NULL)
+			unlink(file->temp);
+		g_free(file->temp);
+		g_free(file->dest);
+		g_free(file);
 	}
-
-out:
-	if (rec->handle) {
-		g_io_channel_unref(rec->handle);
-		rec->handle = NULL;
-	}
-
-	g_free(tmp_name);
-	g_free(dest_name);
-
-	return ret;
 }

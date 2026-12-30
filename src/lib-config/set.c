@@ -40,6 +40,7 @@ void config_node_remove(CONFIG_REC *rec, CONFIG_NODE *parent, CONFIG_NODE *node)
                 parent = rec->mainnode;
 
 	rec->modifycounter++;
+	config_fragments_forget(rec, node);
 	cache_remove(rec, node);
 	parent->value = g_slist_remove(parent->value, node);
 

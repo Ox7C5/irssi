@@ -73,14 +73,16 @@ and
 .IR 11_aliases ).
 The files are joined in ascending numeric prefix order, using filename order
 to break ties, and parsed as one configuration. If no fragments are found,
-Irssi uses the usual defaults. Saving still writes a single
-.I config
-file, which takes precedence over the fragments on the next load. To avoid
-creating one automatically, set
-.B settings_autosave
-to
-.B no
-in the fragments.
+Irssi uses the usual defaults.
+When fragments are active, /SAVE and autosave write changes back to their
+source files. New entries go in the last definition of their section, or
+into a local fragment such as
+.I 99_local.conf
+for a section not yet defined. /SAVE with an explicit path exports a single
+file. If the fragments have changed externally, reload before saving them
+again; autosave writes to
+.I config.autosave
+instead.
 .TP
 .I ~/.irssi/config.autosave
 automatic save of the personal config file when it was changed externally

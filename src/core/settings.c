@@ -25,6 +25,7 @@
 #include <irssi/src/core/misc.h>
 
 #include <irssi/src/lib-config/iconfig.h>
+#include <irssi/src/lib-config/fragments.h>
 #include <irssi/src/core/recode.h>
 #include <irssi/src/core/settings.h>
 #include "default-config.h"
@@ -34,6 +35,7 @@
 #define SETTINGS_AUTOSAVE_TIMEOUT (1000*60*60) /* 1 hour */
 
 CONFIG_REC *mainconfig;
+static CONFIG_FRAGMENTS *main_fragments;
 
 static GString *last_errors;
 static GSList *last_invalid_modules;
@@ -699,8 +701,12 @@ static void irssi_config_save_state(const char *fname)
 
 	g_return_if_fail(fname != NULL);
 
-	if (stat(fname, &statbuf) != 0)
+	if (stat(fname, &statbuf) != 0) {
+		config_last_mtime = 0;
+		config_last_size = 0;
+		config_last_checksum = 0;
 		return;
+	}
 
 	/* save modify time, file size and checksum */
 	config_last_mtime = statbuf.st_mtime;
@@ -712,6 +718,10 @@ int irssi_config_is_changed(const char *fname)
 {
 	struct stat statbuf;
 
+	if (fname == NULL && main_fragments != NULL) {
+		return stat(mainconfig->fname, &statbuf) == 0 || errno != ENOENT ||
+		       config_fragments_changed(main_fragments);
+	}
 	if (fname == NULL)
 		fname = mainconfig->fname;
 
@@ -723,92 +733,17 @@ int irssi_config_is_changed(const char *fname)
 		 config_last_checksum != file_checksum(fname));
 }
 
-static gint config_fragment_compare(gconstpointer a, gconstpointer b)
+gboolean settings_config_is_fragmented(void)
 {
-	const char *left = a, *right = b;
-	const char *left_digits = left + strspn(left, "0");
-	const char *right_digits = right + strspn(right, "0");
-	gsize left_len = strspn(left_digits, "0123456789");
-	gsize right_len = strspn(right_digits, "0123456789");
-	int cmp;
-
-	/* Compare significant digits without converting potentially long prefixes. */
-	if (left_len != right_len)
-		return left_len < right_len ? -1 : 1;
-	cmp = memcmp(left_digits, right_digits, left_len);
-	return cmp != 0 ? cmp : strcmp(left, right);
+	return main_fragments != NULL;
 }
 
-static CONFIG_REC *parse_config_fragments(const char *fname)
+const char *settings_get_save_path(void)
 {
-	CONFIG_REC *config = NULL;
-	GError *error = NULL;
-	GSList *files = NULL, *tmp;
-	GString *contents;
-	GDir *dir;
-	const char *name;
-	char *dirname, *basename;
-
-	basename = g_path_get_basename(fname);
-	if (strcmp(basename, IRSSI_HOME_CONFIG) != 0) {
-		g_free(basename);
-		return NULL;
-	}
-	g_free(basename);
-
-	dirname = g_strconcat(fname, ".d", NULL);
-	dir = g_dir_open(dirname, 0, &error);
-	if (dir != NULL) {
-		while ((name = g_dir_read_name(dir)) != NULL) {
-			if (g_ascii_isdigit(*name))
-				files = g_slist_prepend(files, g_strdup(name));
-		}
-		g_dir_close(dir);
-	} else if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT) ||
-	           g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOTDIR)) {
-		g_clear_error(&error);
-	}
-
-	contents = g_string_new(NULL);
-	files = g_slist_sort(files, config_fragment_compare);
-	for (tmp = files; tmp != NULL; tmp = tmp->next) {
-		char *path = g_build_filename(dirname, tmp->data, NULL);
-		char *data;
-		gsize len;
-
-		if (g_file_test(path, G_FILE_TEST_IS_REGULAR) &&
-		    g_file_get_contents(path, &data, &len, &error)) {
-			if (memchr(data, '\0', len) != NULL)
-				g_set_error(&error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
-				            "%s contains a NUL byte", path);
-			else {
-				g_string_append_len(contents, data, len);
-				if (len == 0 || data[len - 1] != '\n')
-					g_string_append_c(contents, '\n');
-			}
-			g_free(data);
-		}
-		g_free(path);
-		if (error != NULL)
-			break;
-	}
-
-	if (error != NULL || contents->len != 0) {
-		config = config_open(NULL, -1);
-		if (error != NULL)
-			config->last_error = g_strdup(error->message);
-		else
-			config_parse_data(config, contents->str, dirname);
-	}
-
-	g_clear_error(&error);
-	g_slist_free_full(files, g_free);
-	g_string_free(contents, TRUE);
-	g_free(dirname);
-	return config;
+	return main_fragments == NULL ? mainconfig->fname : config_fragments_path(main_fragments);
 }
 
-static CONFIG_REC *parse_configfile(const char *fname)
+static CONFIG_REC *parse_configfile(const char *fname, CONFIG_FRAGMENTS **fragments)
 {
 	CONFIG_REC *config;
 	struct stat statbuf;
@@ -822,7 +757,16 @@ static CONFIG_REC *parse_configfile(const char *fname)
 		path = fname;
 	else {
 		if (errno == ENOENT) {
-			config = parse_config_fragments(fname);
+			char *base = g_path_get_basename(fname);
+
+			config = NULL;
+			if (strcmp(base, IRSSI_HOME_CONFIG) == 0) {
+				char *dirname = g_strconcat(fname, ".d", NULL);
+
+				config = config_fragments_load(dirname, fragments);
+				g_free(dirname);
+			}
+			g_free(base);
 			if (config != NULL)
 				goto parsed;
 		}
@@ -854,12 +798,25 @@ static CONFIG_REC *parse_configfile(const char *fname)
 
 parsed:
 	config_change_file_name(config, fname, 0660);
-        irssi_config_save_state(fname);
 	return config;
+}
+
+static void adopt_config(CONFIG_REC *config, CONFIG_FRAGMENTS *fragments)
+{
+	config_fragments_free(main_fragments);
+	if (mainconfig != NULL)
+		config_close(mainconfig);
+	mainconfig = config;
+	main_fragments = fragments;
+	config_fragments_activate(fragments, config);
+	irssi_config_save_state(config->fname);
+	config_last_modifycounter = config->modifycounter;
 }
 
 static void init_configfile(void)
 {
+	CONFIG_FRAGMENTS *fragments = NULL;
+	CONFIG_REC *config;
 	struct stat statbuf;
 	char *str;
 
@@ -875,8 +832,8 @@ static void init_configfile(void)
 			get_irssi_dir(), get_irssi_dir());
 	}
 
-	mainconfig = parse_configfile(NULL);
-	config_last_modifycounter = mainconfig->modifycounter;
+	config = parse_configfile(NULL, &fragments);
+	adopt_config(config, fragments);
 
 	/* any errors? */
 	if (config_last_error(mainconfig) != NULL) {
@@ -889,12 +846,13 @@ static void init_configfile(void)
 
 int settings_reread(const char *fname)
 {
+	CONFIG_FRAGMENTS *fragments = NULL;
 	CONFIG_REC *tempconfig;
 	char *str;
 
 	str = fname == NULL ? NULL : convert_home(fname);
-	tempconfig = parse_configfile(str);
-        g_free_not_null(str);
+	tempconfig = parse_configfile(str, &fragments);
+	g_free_not_null(str);
 
 	if (tempconfig == NULL) {
 		signal_emit("gui dialog", 2, "error", g_strerror(errno));
@@ -908,12 +866,11 @@ int settings_reread(const char *fname)
 		g_free(str);
 
 		config_close(tempconfig);
-                return FALSE;
+		config_fragments_free(fragments);
+		return FALSE;
 	}
 
-	config_close(mainconfig);
-	mainconfig = tempconfig;
-	config_last_modifycounter = mainconfig->modifycounter;
+	adopt_config(tempconfig, fragments);
 
 	signal_emit("setup changed", 0);
 	signal_emit("setup reread", 1, mainconfig->fname);
@@ -922,23 +879,46 @@ int settings_reread(const char *fname)
 
 int settings_save(const char *fname, int autosave)
 {
+	struct stat st;
 	char *str;
 	int error;
 
-	if (fname == NULL)
-		fname = mainconfig->fname;
-
-	error = config_write(mainconfig, fname, 0660) != 0;
-	irssi_config_save_state(fname);
-	config_last_modifycounter = mainconfig->modifycounter;
+	if (fname == NULL && main_fragments != NULL) {
+		fname = config_fragments_path(main_fragments);
+		if (stat(mainconfig->fname, &st) == 0 || errno != ENOENT) {
+			g_free(mainconfig->last_error);
+			mainconfig->last_error =
+			    g_strdup("The single configuration file now takes "
+			             "precedence; reload or save to another file");
+			error = -1;
+		} else {
+			error = config_fragments_save(main_fragments, mainconfig);
+		}
+		if (error == 0)
+			config_last_modifycounter = mainconfig->modifycounter;
+	} else {
+		if (fname == NULL)
+			fname = mainconfig->fname;
+		error = config_write(mainconfig, fname, 0660);
+		if (error == 0 && strcmp(fname, mainconfig->fname) == 0) {
+			config_fragments_free(main_fragments);
+			main_fragments = NULL;
+		}
+		if (error == 0 && (main_fragments == NULL || autosave)) {
+			if (main_fragments == NULL)
+				irssi_config_save_state(fname);
+			config_last_modifycounter = mainconfig->modifycounter;
+		}
+	}
 	if (error) {
 		str = g_strdup_printf("Couldn't save configuration file: %s",
 				      config_last_error(mainconfig));
 		signal_emit("gui dialog", 2, "error", str);
 		g_free(str);
+		return FALSE;
 	}
 	signal_emit("setup saved", 2, fname, GINT_TO_POINTER(autosave));
-        return !error;
+	return TRUE;
 }
 
 static int sig_autosave(void)
@@ -1008,5 +988,9 @@ void settings_deinit(void)
 	g_hash_table_destroy(settings);
 	settings = NULL;
 
-	if (mainconfig != NULL) config_close(mainconfig);
+	config_fragments_free(main_fragments);
+	main_fragments = NULL;
+	if (mainconfig != NULL)
+		config_close(mainconfig);
+	mainconfig = NULL;
 }

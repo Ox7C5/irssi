@@ -7,12 +7,14 @@
 
     -formats:    Saves all the formats into the theme file.
 
-    The file to save the configuration or theme into; if no parameter is given,
-    the active configuration or theme file will be used.
+    The file to save the configuration or theme into. If no file is given,
+    Irssi saves to the active config file, config.d fragments, or theme file.
 
 %9Description:%9
 
-    Saves the configuration file.
+    Saves the active configuration. When using config.d, changes are written
+    back to the fragments unless a file is specified for a single-file export.
+    If a fragment was changed outside Irssi, use /RELOAD before saving to it.
 
 %9Examples:%9
 

@@ -130,6 +130,8 @@ void settings_clean_invalid(void);
 
 /* if `fname' is NULL, the default is used */
 int settings_reread(const char *fname);
+gboolean settings_config_is_fragmented(void);
+const char *settings_get_save_path(void);
 int settings_save(const char *fname, int autosave);
 int irssi_config_is_changed(const char *fname);
 

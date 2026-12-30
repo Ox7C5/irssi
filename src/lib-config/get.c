@@ -60,6 +60,7 @@ CONFIG_NODE *config_node_section_index(CONFIG_REC *rec, CONFIG_NODE *parent, con
 			/* move it to wanted position */
 			parent->value = g_slist_remove(parent->value, node);
 			parent->value = g_slist_insert(parent->value, node, index);
+			config_fragments_order_changed(rec, parent);
 		}
 		if (!is_node_list(node)) {
 			int error = 0;
@@ -92,6 +93,10 @@ CONFIG_NODE *config_node_section_index(CONFIG_REC *rec, CONFIG_NODE *parent, con
 
 	node->type = new_type;
 	node->key = key == NULL ? NULL : g_strdup(key);
+	if (index >= 0)
+		config_fragments_order_changed(rec, parent);
+	else
+		config_fragments_structure_changed(rec);
 
 	return node;
 }
@@ -120,6 +125,7 @@ CONFIG_NODE *config_node_traverse(CONFIG_REC *rec, const char *section, int crea
 						   new_type == NODE_TYPE_LIST ? "list" : "block", section,
 						   node->type == NODE_TYPE_LIST ? "list" : "block");
 				node->type = new_type;
+				config_fragments_structure_changed(rec);
 			}
 		}
 		return node;
