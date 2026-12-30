@@ -1,3 +1,4 @@
+subdir('core')
 subdir('fe-common')
 subdir('irc')
 if want_textui

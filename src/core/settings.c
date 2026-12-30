@@ -723,6 +723,91 @@ int irssi_config_is_changed(const char *fname)
 		 config_last_checksum != file_checksum(fname));
 }
 
+static gint config_fragment_compare(gconstpointer a, gconstpointer b)
+{
+	const char *left = a, *right = b;
+	const char *left_digits = left + strspn(left, "0");
+	const char *right_digits = right + strspn(right, "0");
+	gsize left_len = strspn(left_digits, "0123456789");
+	gsize right_len = strspn(right_digits, "0123456789");
+	int cmp;
+
+	/* Compare significant digits without converting potentially long prefixes. */
+	if (left_len != right_len)
+		return left_len < right_len ? -1 : 1;
+	cmp = memcmp(left_digits, right_digits, left_len);
+	return cmp != 0 ? cmp : strcmp(left, right);
+}
+
+static CONFIG_REC *parse_config_fragments(const char *fname)
+{
+	CONFIG_REC *config = NULL;
+	GError *error = NULL;
+	GSList *files = NULL, *tmp;
+	GString *contents;
+	GDir *dir;
+	const char *name;
+	char *dirname, *basename;
+
+	basename = g_path_get_basename(fname);
+	if (strcmp(basename, IRSSI_HOME_CONFIG) != 0) {
+		g_free(basename);
+		return NULL;
+	}
+	g_free(basename);
+
+	dirname = g_strconcat(fname, ".d", NULL);
+	dir = g_dir_open(dirname, 0, &error);
+	if (dir != NULL) {
+		while ((name = g_dir_read_name(dir)) != NULL) {
+			if (g_ascii_isdigit(*name))
+				files = g_slist_prepend(files, g_strdup(name));
+		}
+		g_dir_close(dir);
+	} else if (g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT) ||
+	           g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOTDIR)) {
+		g_clear_error(&error);
+	}
+
+	contents = g_string_new(NULL);
+	files = g_slist_sort(files, config_fragment_compare);
+	for (tmp = files; tmp != NULL; tmp = tmp->next) {
+		char *path = g_build_filename(dirname, tmp->data, NULL);
+		char *data;
+		gsize len;
+
+		if (g_file_test(path, G_FILE_TEST_IS_REGULAR) &&
+		    g_file_get_contents(path, &data, &len, &error)) {
+			if (memchr(data, '\0', len) != NULL)
+				g_set_error(&error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
+				            "%s contains a NUL byte", path);
+			else {
+				g_string_append_len(contents, data, len);
+				if (len == 0 || data[len - 1] != '\n')
+					g_string_append_c(contents, '\n');
+			}
+			g_free(data);
+		}
+		g_free(path);
+		if (error != NULL)
+			break;
+	}
+
+	if (error != NULL || contents->len != 0) {
+		config = config_open(NULL, -1);
+		if (error != NULL)
+			config->last_error = g_strdup(error->message);
+		else
+			config_parse_data(config, contents->str, dirname);
+	}
+
+	g_clear_error(&error);
+	g_slist_free_full(files, g_free);
+	g_string_free(contents, TRUE);
+	g_free(dirname);
+	return config;
+}
+
 static CONFIG_REC *parse_configfile(const char *fname)
 {
 	CONFIG_REC *config;
@@ -736,6 +821,12 @@ static CONFIG_REC *parse_configfile(const char *fname)
 	if (stat(fname, &statbuf) == 0)
 		path = fname;
 	else {
+		if (errno == ENOENT) {
+			config = parse_config_fragments(fname);
+			if (config != NULL)
+				goto parsed;
+		}
+
 		/* user configuration file not found, use the default one
 		   from sysconfdir */
                 path = SYSCONFDIR"/"IRSSI_GLOBAL_CONFIG;
@@ -761,6 +852,7 @@ static CONFIG_REC *parse_configfile(const char *fname)
         else
 		config_parse_data(config, default_config, "internal");
 
+parsed:
 	config_change_file_name(config, fname, 0660);
         irssi_config_save_state(fname);
 	return config;
